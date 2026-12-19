@@ -1,0 +1,394 @@
+---
+title: "Do Remittances Raise Household Living Standards in Somalia?"
+author: "Mohamed Farah Mohamed"
+date: "December 16, 2026"
+format:
+  pdf:
+    geometry: margin=1in
+    fontsize: 11pt
+    linestretch: 1.15
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \floatplacement{table}{H}
+        \floatplacement{figure}{H}
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(haven)        # read_dta()
+library(tidyverse)    # dplyr, ggplot2
+library(modelsummary) # tables
+library(kableExtra)   # scale tables to fit the page
+library(estimatr)     # p-values in Table 1
+library(sandwich)     # robust standard errors
+library(lmtest)       # coeftest(), coefci()
+```
+
+## 1. Introduction and Research Question
+
+I am from Somalia and regularly send money to family in Somalia and Kenya, which made me curious whether remittances improve living standards more broadly. Remittances are a major source of income in Somalia, equal to about 16.7% of GDP in 2022 (World Bank, 2026), and many households rely on them after decades of conflict and drought. Knowing whether they are linked to better living standards matters for poverty policy.
+
+**Research question:** Do Somali households that receive remittances have higher consumption per person and a lower probability of being poor?
+
+The **dependent variables** are real consumption per person per year (USD) and an indicator for being below the national poverty line. The **main explanatory variable** equals 1 if the household received remittances. **Controls** include the household head's schooling, sex and age, household size, displacement status and location.
+
+**Hypothesis:** Remittance households have higher consumption and a lower probability of being poor, since remittances add to income. This is consistent with evidence that remittances reduce poverty (Adams and Page, 2005) and raise household spending (Yang, 2008).
+
+## 2. Data and Descriptive Analysis
+
+I use the Somalia Integrated Household Budget Survey (SIHBS) 2022, a nationally representative survey of urban, rural, nomadic and displaced households collected by the Somalia National Bureau of Statistics (SNBS, 2023). The **unit of observation is the household**, and the data are a **2022 cross-section**. I merge three files by household ID: the household file (remittances), the consumption file (consumption and poverty) and the members file (head's sex, age and schooling).
+
+```{r}
+#| label: read-data
+#| include: false
+# Read the data
+household_level    <- read_dta("Data/hh.dta")       # households: remittances
+consumption_totals <- read_dta("Data/consagg.dta")  # households: consumption and poverty
+household_members  <- read_dta("Data/hhm.dta")      # people: head characteristics
+```
+
+```{r}
+#| label: remittances
+#| include: false
+# Remittance indicator: remt9_02 (1 = Yes, 2 = No) -> 1/0
+print_labels(household_level$remt9_02)
+remittances <- household_level %>%
+  transmute(hid, remt9_02, remit = if_else(remt9_02 == 1, 1, 0))
+table(old = remittances$remt9_02, new = remittances$remit)   # check recoding
+```
+
+```{r}
+#| label: head-codes
+#| include: false
+# Check codes before recoding
+print_labels(household_members$qsn1_04)   # relationship (1 = Head)
+print_labels(household_members$qsn1_03)   # sex (1 = Male, 2 = Female)
+print_labels(household_members$qsn2_05)   # ever went to school (1 = Yes, 2 = No)
+```
+
+```{r}
+#| label: heads
+#| include: false
+# Household head: sex, age and schooling
+heads <- household_members %>%
+  filter(qsn1_04 == 1) %>%
+  transmute(
+    hid,
+    head_female    = if_else(qsn1_03 == 2, 1, 0),  # 1 = female
+    head_age       = as.numeric(qsn1_05),          # age in years
+    head_schooling = if_else(qsn2_05 == 1, 1, 0)   # 1 = ever went to school
+  ) %>%
+  distinct(hid, .keep_all = TRUE)
+```
+
+```{r}
+#| label: merge
+#| include: false
+# Merge into the consumption file
+analysis_data <- consumption_totals %>%
+  select(hid, pcer, poor, hhsize, ea_type_n, region_n, idp) %>%
+  left_join(remittances %>% select(hid, remit), by = "hid") %>%
+  left_join(heads, by = "hid") %>%
+  mutate(
+    log_pcer  = log(pcer),             # log consumption per person
+    area_type = as_factor(ea_type_n),  # rural (reference), urban, nomadic
+    region    = as_factor(region_n),   # 18 regions, Awdal is the reference
+    idp       = as_factor(idp)         # displaced (Yes) or not (No)
+  ) %>%
+  filter(pcer > 0) %>%
+  drop_na(remit, head_female, head_age, head_schooling)
+
+n_regions_total <- n_distinct(analysis_data$region)
+```
+
+After dropping households with missing values, the sample has **`r format(nrow(analysis_data), big.mark = ",")` households**.
+
+**Variables.**
+
+-   **Consumption per person (*pcer*):** real yearly consumption per person in USD (food, non-food items, housing and durable goods), adjusted for regional price differences. I use its log.
+-   **Poor:** 1 if consumption per person is below the national poverty line, 0 otherwise. It is used only as a dependent variable.
+-   **Remittances (*remit*):** 1 if the household reports receiving remittances (question 9.02), 0 otherwise.
+-   **Household size:** number of household members.
+-   **Head's sex, age and schooling:** *female head* = 1 if the head is a woman; *head age* in years (recorded in five-year groups); *head went to school* = 1 if the head ever attended any formal school (question 2.05, "Did \[NAME\] ever go to school?"). This variable does not distinguish primary, secondary or university education; it only separates heads with some schooling from those with none.
+-   **Displacement (*IDP*):** whether the household is internally displaced.
+-   **Area type:** a qualitative variable with three categories: rural, urban and nomadic. It enters the regression as two dummy (0/1) variables, *urban* and *nomadic*, with rural households as the reference group.
+-   **Region:** a qualitative variable for the `r n_regions_total` regions of Somalia (for example Banadir, Bari, Bay and Middle Shabelle). It enters as `r n_regions_total - 1` dummy variables, one for each region except Awdal, the reference region. Region captures differences in conflict, drought, markets and access to services.
+
+```{r}
+#| label: tbl-descriptive
+#| tbl-cap: "Descriptive statistics by remittance status"
+analysis_data %>%
+  mutate(Remittances = if_else(remit == 1, "Receives", "Does not receive")) %>%
+  select(Remittances,
+         `Consumption per person (USD)` = pcer,
+         `Log consumption per person`   = log_pcer,
+         `Poor (0/1)`                   = poor,
+         `Household size`               = hhsize,
+         `Female head (0/1)`            = head_female,
+         `Head age (years)`             = head_age,
+         `Head went to school (0/1)`    = head_schooling) %>%
+  datasummary_balance(~ Remittances, data = ., dinm_statistic = "p.value",
+                      fmt = 3, output = "kableExtra") %>%
+  kable_styling(latex_options = c("scale_down", "HOLD_position"))
+```
+
+**Patterns.** About 21.9% of households receive remittances. They consume slightly more per person (963 vs. 936 USD; about 4% in logs, p = 0.030) and are slightly less likely to be poor (49.1% vs. 52.1%, p = 0.045). They are also more often female-headed (65.3% vs. 49.5%) and have older heads (45.3 vs. 40.3 years), both p \< 0.001, possibly because men work abroad. Because these differences may also affect consumption, I control for them in the regressions. Statistics are unweighted.
+
+```{r}
+#| label: fig-consumption
+#| fig-cap: "Distribution of log consumption per person by remittance status"
+#| fig-width: 6
+#| fig-height: 3
+ggplot(analysis_data,
+       aes(x = log_pcer,
+           fill = factor(remit, labels = c("No remittances", "Remittances")))) +
+  geom_density(alpha = 0.5) +
+  geom_vline(data = analysis_data %>% group_by(remit) %>% summarize(m = mean(log_pcer)),
+             aes(xintercept = m, color = factor(remit)),
+             linetype = "dashed", show.legend = FALSE) +
+  labs(x = "Log real consumption per person (USD per year)", y = "Density", fill = NULL,
+       caption = "Source: SIHBS 2022, Somalia National Bureau of Statistics") +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+```{r}
+#| label: fig-scatter
+#| fig-cap: "Log consumption per person by household size and remittance status"
+#| fig-width: 6
+#| fig-height: 2.8
+ggplot(analysis_data,
+       aes(x = hhsize, y = log_pcer,
+           color = factor(remit, labels = c("No remittances", "Remittances")))) +
+  geom_jitter(alpha = 0.15, width = 0.3, size = 0.8) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(x = "Household size (people)", y = "Log consumption per person", color = NULL,
+       caption = "Source: SIHBS 2022, Somalia National Bureau of Statistics") +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+```{r}
+#| label: fig-region
+#| fig-cap: "Poverty rate and average consumption by region and remittance status"
+#| fig-width: 6
+#| fig-height: 3.2
+# Region summary: average consumption and poverty rate for each group
+region_summary <- analysis_data %>%
+  group_by(region, remit) %>%
+  summarize(
+    avg_consumption = mean(pcer),
+    poverty_rate    = mean(poor) * 100,
+    households      = n(),
+    .groups = "drop"
+  )
+
+ggplot(region_summary,
+       aes(x = avg_consumption, y = poverty_rate,
+           color = factor(remit, labels = c("No remittances", "Remittances")))) +
+  geom_point(aes(size = households), alpha = 0.7) +
+  geom_smooth(method = "lm", se = FALSE) +
+  labs(x = "Average consumption per person (USD per year)", y = "Poverty rate (%)",
+       color = NULL, size = "Households",
+       caption = "Source: SIHBS 2022, Somalia National Bureau of Statistics") +
+  theme_minimal()
+```
+
+```{r}
+#| label: region-numbers
+#| include: false
+# Count regions where remittance households have a lower poverty rate
+region_compare <- region_summary %>%
+  select(region, remit, poverty_rate) %>%
+  pivot_wider(names_from = remit, values_from = poverty_rate, names_prefix = "remit_") %>%
+  drop_na()
+n_regions <- nrow(region_compare)
+n_lower   <- sum(region_compare$remit_1 < region_compare$remit_0)
+```
+
+Figure 1 shows the two consumption distributions overlap almost entirely, with non-remittance households slightly more common at low levels. Figure 2 shows consumption per person falls sharply with household size, and the two groups' lines stay close, so household size is an important control. Figure 3 summarizes each region: regions with higher average consumption have much lower poverty, and remittance households have a lower poverty rate than other households in `r n_lower` of `r n_regions` regions. This suggests that where a household lives matters for poverty at least as much as whether it receives remittances.
+
+## 3. Econometric Methodology
+
+I estimate the relationship between remittances and household welfare using ordinary least squares (OLS). I start with a simple regression and add controls step by step, so I can see how the remittance coefficient changes as I compare more similar households.
+
+**Model 1 (simple regression):** $$\log(\text{pcer}_i) = \beta_0 + \beta_1\,\text{remit}_i + u_i$$
+
+**Model 2 (household and head controls):** $$\log(\text{pcer}_i) = \beta_0 + \beta_1\,\text{remit}_i + \beta_2\,\text{hhsize}_i + \beta_3\,\text{female}_i + \beta_4\,\text{age}_i + \beta_5\,\text{school}_i + \beta_6\,\text{notIDP}_i + u_i$$
+
+**Model 3 (adding location dummies):** $$\log(\text{pcer}_i) = \text{Model 2} + \gamma_1\,\text{urban}_i + \gamma_2\,\text{nomadic}_i + \sum_{r=1}^{`r n_regions_total - 1`} \delta_r\,\text{region}_{ri} + u_i$$
+
+Area type and region are qualitative variables, so they enter as dummy (0/1) variables, leaving out one reference category each (rural households and the Awdal region) to avoid perfect collinearity. Each $\gamma$ or $\delta$ compares that group with the reference group.
+
+$\log(\text{pcer}_i)$ is log real consumption per person of household $i$, and $\text{remit}_i$ equals 1 if the household received remittances. Because the outcome is in logs, $100 \times \beta_1$ is approximately the percent difference in consumption between the two groups.
+
+**Poverty as a separate outcome.** As a second outcome, I re-estimate Model 3 with *poor* (0/1) as the **dependent variable**, a linear probability model where $\beta_1$ is the change in the probability of being poor. Poverty is never used as an explanatory variable, because it is defined directly from consumption per person.
+
+**Choice of controls.** Each control affects consumption and may differ between remittance and non-remittance households, so omitting it would bias $\beta_1$ (omitted variable bias). Larger households have lower consumption per person. The head's schooling captures earning ability and age captures life-cycle differences. Female-headed households are more common among receivers, often because men work abroad. Urban areas have better access to transfer services and jobs, regions differ in conflict, drought and markets, and displaced households are poorer with weaker diaspora ties. I do not control for electricity or housing quality, because remittances may improve them (bad controls).
+
+**Assumptions.** OLS is unbiased if the model is linear in parameters, the sample is random, there is no perfect collinearity, and the error has zero mean given the regressors. The last assumption is the most demanding: it fails if unobserved factors, such as family wealth before migration, affect both remittances and consumption. Because the variance of consumption likely differs across households, I use heteroskedasticity-robust (HC1) standard errors.
+
+```{r}
+#| label: models
+#| include: false
+# Consumption models
+model_1_simple   <- lm(log_pcer ~ remit, data = analysis_data)
+model_2_controls <- lm(log_pcer ~ remit + hhsize + head_female + head_age + head_schooling + idp,
+                       data = analysis_data)
+model_3_location <- lm(log_pcer ~ remit + hhsize + head_female + head_age + head_schooling + idp +
+                         area_type + region, data = analysis_data)
+# Poverty as the dependent variable (linear probability model)
+model_4_poverty  <- lm(poor ~ remit + hhsize + head_female + head_age + head_schooling + idp +
+                         area_type + region, data = analysis_data)
+
+# Labels shared by the tables
+coef_labels <- c("remit"            = "Receives remittances",
+                 "hhsize"           = "Household size",
+                 "head_female"      = "Female head",
+                 "head_age"         = "Head age",
+                 "head_schooling"   = "Head went to school",
+                 "idpNo"            = "Not displaced (non-IDP)",
+                 "area_typeUrban"   = "Urban (vs. rural)",
+                 "area_typeNomadic" = "Nomadic (vs. rural)",
+                 "(Intercept)"      = "Constant")
+```
+
+## 4. Regression Results and Interpretation
+
+```{r}
+#| label: tbl-results
+#| tbl-cap: "OLS estimates of remittances on log consumption per person"
+modelsummary(
+  list("(1) Simple" = model_1_simple, "(2) Controls" = model_2_controls,
+       "(3) Location" = model_3_location),
+  vcov     = "HC1",
+  coef_map = coef_labels,
+  add_rows = tibble::tibble(
+    term = "Region dummies",
+    `(1) Simple` = "No", `(2) Controls` = "No", `(3) Location` = "Yes"),
+  gof_map  = c("nobs", "r.squared", "adj.r.squared"),
+  stars    = c("*" = 0.1, "**" = 0.05, "***" = 0.01),
+  notes    = "Dependent variable: log consumption per person. Robust (HC1) standard errors in parentheses. Reference groups: displaced, rural, Awdal region.",
+  output   = "kableExtra"
+) %>%
+  kable_styling(latex_options = c("scale_down", "HOLD_position"))
+```
+
+```{r}
+#| label: tbl-poverty
+#| tbl-cap: "Linear probability model: remittances and the probability of being poor"
+modelsummary(
+  list("Poor (0/1)" = model_4_poverty),
+  vcov     = "HC1",
+  coef_map = coef_labels,
+  add_rows = tibble::tibble(term = "Region dummies", `Poor (0/1)` = "Yes"),
+  gof_map  = c("nobs", "r.squared"),
+  stars    = c("*" = 0.1, "**" = 0.05, "***" = 0.01),
+  notes    = "Dependent variable: poor (0/1). Same controls as Model 3. Robust (HC1) standard errors in parentheses.",
+  output   = "kableExtra"
+) %>%
+  kable_styling(latex_options = c("HOLD_position"))
+```
+
+```{r}
+#| label: results-numbers
+#| include: false
+# Numbers for the text (robust SEs), so the paragraphs update automatically
+get <- function(m, term = "remit") {
+  ct <- coeftest(m, vcov = vcovHC(m, type = "HC1"))
+  ci <- coefci(m, vcov = vcovHC(m, type = "HC1"))
+  list(b = ct[term, 1], se = ct[term, 2], p = ct[term, 4],
+       lo = ci[term, 1], hi = ci[term, 2])
+}
+r1 <- get(model_1_simple); r2 <- get(model_2_controls)
+r3 <- get(model_3_location); r4 <- get(model_4_poverty)
+f   <- function(x, d = 3) formatC(x, format = "f", digits = d)
+pct <- function(b) f(100 * b, 1)
+exact_pct <- function(b) f(abs(100 * (exp(b) - 1)), 0)   # exact % size for large log coefficients
+pv  <- function(p) if (p < 0.001) "p < 0.001" else paste0("p = ", f(p))
+sig <- function(p) if (p < 0.01) "significant at the 1% level" else
+  if (p < 0.05) "significant at the 5% level" else
+  if (p < 0.10) "significant only at the 10% level" else "not statistically significant"
+updown <- function(b) if (b > 0) "higher" else "lower"
+
+# Controls (Model 2, Model 3 and the poverty model)
+c2_age  <- get(model_2_controls, "head_age")
+c2_sch  <- get(model_2_controls, "head_schooling")
+c3_hh   <- get(model_3_location, "hhsize")
+c3_idp  <- get(model_3_location, "idpNo")
+c3_urb  <- get(model_3_location, "area_typeUrban")
+c3_nom  <- get(model_3_location, "area_typeNomadic")
+p_hh    <- get(model_4_poverty, "hhsize")
+p_idp   <- get(model_4_poverty, "idpNo")
+p_urb   <- get(model_4_poverty, "area_typeUrban")
+p_nom   <- get(model_4_poverty, "area_typeNomadic")
+```
+
+**Main results.** In the simple regression (Table 2, column 1), households that receive remittances have about `r pct(r1$b)`% `r updown(r1$b)` consumption per person ($\hat\beta_1$ = `r f(r1$b)`, SE = `r f(r1$se)`, `r pv(r1$p)`), which is `r sig(r1$p)`. Adding household and head controls (column 2) changes the estimate to `r f(r2$b)` (`r pv(r2$p)`), and adding area-type and region dummies (column 3) gives `r f(r3$b)` (SE = `r f(r3$se)`, `r pv(r3$p)`, 95% CI \[`r f(r3$lo)`, `r f(r3$hi)`\]), which is `r sig(r3$p)`. In the poverty model (Table 3), receiving remittances changes the probability of being poor by `r pct(r4$b)` percentage points (`r pv(r4$p)`), `r sig(r4$p)`.
+
+**Changes across models.** The biggest change in the remittance coefficient comes from adding the area-type and region dummies, which also raise the $R^2$ from `r f(summary(model_2_controls)$r.squared)` to `r f(summary(model_3_location)$r.squared)`. This suggests that remittance households tend to live in areas where consumption is higher, so the raw gap in column 1 reflects location rather than remittances, an example of omitted variable bias. The head's schooling and age also lose significance once location is included, likely because heads who attended school are concentrated in urban areas.
+
+**Control variables.** Several controls have large and statistically significant effects (Tables 2 and 3):
+
+-   **Household size:** each additional member is associated with about `r pct(abs(c3_hh$b))`% `r updown(c3_hh$b)` consumption per person and a `r pct(p_hh$b)` percentage point higher probability of being poor, since the same resources are shared among more people.
+-   **Displacement:** non-displaced households consume about `r exact_pct(c3_idp$b)`% more than displaced (IDP) households and are `r pct(abs(p_idp$b))` percentage points less likely to be poor.
+-   **Area type:** compared with rural households, urban households consume about `r exact_pct(c3_urb$b)`% more and are `r pct(abs(p_urb$b))` points less likely to be poor, while nomadic households consume about `r exact_pct(c3_nom$b)`% less and are `r pct(p_nom$b)` points more likely to be poor.
+-   **Head's schooling and age (Model 2 only):** before location is controlled, households whose head attended school consume about `r pct(c2_sch$b)`% more, and each extra year of the head's age adds about `r pct(c2_age$b)`%.
+
+Region dummies are also jointly important, with large differences across regions (Appendix Table A1).
+
+**Economic significance and hypothesis.** Even before controls, the remittance gap is small: about 4%, or roughly 27 USD per person per year, compared with an `r pct(abs(c3_hh$b))`% drop in consumption for each extra household member. After controls, the effect is close to zero, and the 95% confidence interval rules out large positive effects. The results therefore do not support my hypothesis that remittance households have higher consumption or a lower probability of being poor.
+
+**Causal interpretation.** These estimates are associations, not causal effects. First, **omitted variable bias**: households that sent a member abroad may have been richer, better connected or more educated before migration, and these unobserved traits also affect consumption. Second, **reverse causality**: poverty and drought can lead families to ask relatives abroad for help, so low consumption may cause remittances, which would bias $\beta_1$ downward and could explain the small estimate. Third, **measurement error**: remittance receipt is self-reported and may be under-reported, the indicator ignores the amount received, and the head's age is recorded in five-year groups. Each of these could bias the estimates, so the results should be read as descriptive evidence.
+
+## 5. Conclusion and Limitations
+
+**Main findings.** This paper asked whether Somali households that receive remittances live better than those that do not. Without controls, remittance households consume about 4.2% more per person. This gap falls to 3.1% after controlling for household and head characteristics, and disappears once I compare households in the same area type and region. Remittances are also not linked to a lower chance of being poor. Household size, displacement and location matter much more for consumption.
+
+**Hypothesis.** These results are not consistent with my hypothesis. The small raw gap seems to come from where remittance households live, not from the remittances themselves.
+
+**Limitations.** These results show correlation, not causation. Families may receive remittances because they are struggling, so remittances may help them catch up to others, which would hide a real benefit. Unmeasured factors, like family wealth, may also affect the results. Remittances are measured only as yes or no, not by amount, and may be under-reported. Schooling is measured only as ever attending school, not by level. The data cover one year, are unweighted, and include only households inside Somalia.
+
+**Additional evidence.** Stronger conclusions would come from data that follows the same households over time, information on how much money households receive, or instrumental variable (IV) estimation using factors that change remittances for reasons unrelated to household needs, such as exchange rate changes in migrants' host countries (Yang, 2008).
+
+\newpage
+
+## Data Availability and Reproducibility
+
+SIHBS 2022, Somalia National Bureau of Statistics: <https://microdata.nbs.gov.so/index.php/catalog/59>. Create a free account, click *Get Microdata*, complete the public-use form, and download *hh*, *consagg* and *hhm* in Stata (.dta) format into a folder named `Data` next to this file.
+
+## References
+
+Adams, R. H., & Page, J. (2005). Do international migration and remittances reduce poverty in developing countries? *World Development*, 33(10), 1645–1669.
+
+Somalia National Bureau of Statistics. (2023). *Somalia Integrated Household Budget Survey (SIHBS) 2022* \[Data set\]. Somali National Data Archive (SoNADA). <https://microdata.nbs.gov.so/index.php/catalog/59>
+
+World Bank. (2026). *World Development Indicators: Personal remittances, received (% of GDP), Somalia* \[Indicator BX.TRF.PWKR.DT.GD.ZS\]. <https://data.worldbank.org/indicator/BX.TRF.PWKR.DT.GD.ZS>
+
+Yang, D. (2008). International migration, remittances and household investment: Evidence from Philippine migrants' exchange rate shocks. *The Economic Journal*, 118(528), 591–630.
+
+## Appendix
+
+```{r}
+#| label: tbl-regions
+#| tbl-cap: "Appendix Table A1: Area-type and region dummy coefficients (reference: rural, Awdal)"
+location_terms  <- grep("^(area_type|region)", names(coef(model_3_location)), value = TRUE)
+location_labels <- setNames(sub("^area_type|^region", "", location_terms), location_terms)
+
+modelsummary(
+  list("Log consumption" = model_3_location, "Poor (0/1)" = model_4_poverty),
+  vcov     = "HC1",
+  coef_map = location_labels,
+  gof_map  = c("nobs"),
+  stars    = c("*" = 0.1, "**" = 0.05, "***" = 0.01),
+  notes    = "Coefficients from Model 3 and the poverty model. Robust (HC1) standard errors in parentheses.",
+  output   = "kableExtra"
+) %>%
+  kable_styling(latex_options = c("HOLD_position"), font_size = 9)
+```

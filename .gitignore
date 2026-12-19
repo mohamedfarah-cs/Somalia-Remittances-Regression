@@ -1,0 +1,17 @@
+# Survey data (public-use license: download it yourself, see Data/README.md)
+Data/
+Data.zip
+*.dta
+
+# Drafts and course files
+analysis.qmd
+analysis.pdf
+ECON229_Final_Empirical_Project*.pdf
+
+# R and Quarto
+.Rhistory
+.RData
+.Rproj.user/
+project_files/
+*.log
+.DS_Store
